@@ -574,6 +574,12 @@ void Screen::setup()
         brightness = uiconfig.screen_brightness;
     }
 
+    // Propagate UI config screen_timeout to PowerFSM display.screen_on_secs
+    // This allows the screen timeout set via MUI to take effect
+    if (uiconfig.screen_timeout > 0) {
+        config.display.screen_on_secs = uiconfig.screen_timeout;
+    }
+
     // Detect OLED subtype (if supported by board variant)
 #ifdef AutoOLEDWire_h
     if (isAUTOOled)
