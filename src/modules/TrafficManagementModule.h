@@ -58,11 +58,11 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
 
   private:
     // =========================================================================
-    // Unified Cache Entry (10 bytes) - Same for ALL platforms
+    // Unified Cache Entry (12 bytes) - Same for ALL platforms
     // =========================================================================
     //
     // A single compact structure used across ESP32, NRF52, and all other platforms.
-    // Memory: 10 bytes × 2048 entries = 20KB
+    // Memory: 12 bytes × 2048 entries = 24KB
     //
     // Position Fingerprinting:
     //   Instead of storing full coordinates (8 bytes) or a computed hash,
@@ -82,6 +82,10 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
     //   - Max 339 seconds allows ~24 hour range (255 * 339 = 86445 sec)
     //   - interval/2 ensures at least 2 ticks per configured interval
     //
+    // Greylisting Trust States:
+    //   NEW (0) -> GREYLISTED (1) -> TRUSTED (2) -> (optional) BLOCKED (3)
+    //   State is reset if node ID changes (new entry created).
+    //
     // Layout:
     //   [0-3]   node            - NodeNum (4 bytes)
     //   [4]     pos_fingerprint - 4 bits lat + 4 bits lon (1 byte)
@@ -90,17 +94,21 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
     //   [7]     pos_time        - Position timestamp (1 byte, adaptive resolution)
     //   [8]     rate_time       - Rate window start (1 byte, adaptive resolution)
     //   [9]     unknown_time    - Unknown tracking start (1 byte, adaptive resolution)
+    //   [10]    greylist_flags  - Trust state: 0=NEW, 1=GREYLISTED, 2=TRUSTED, 3=BLOCKED (1 byte)
+    //   [11]    greylist_time   - First-seen timestamp (1 byte, adaptive resolution)
     //
     struct __attribute__((packed)) UnifiedCacheEntry {
         NodeNum node;            // 4 bytes - Node identifier (0 = empty slot)
         uint8_t pos_fingerprint; // 1 byte  - Lower 4 bits of lat + lon
         uint8_t rate_count;      // 1 byte  - Packet count (saturates at 255)
-        uint8_t unknown_count;   // 1 byte  - Unknown packet count (saturates at 255)
-        uint8_t pos_time;        // 1 byte  - Position timestamp (adaptive resolution)
-        uint8_t rate_time;       // 1 byte  - Rate window start (adaptive resolution)
-        uint8_t unknown_time;    // 1 byte  - Unknown tracking start (adaptive resolution)
+        uint8_t unknown_count;    // 1 byte  - Unknown packets count (saturates at 255)
+        uint8_t pos_time;         // 1 byte  - Position timestamp (adaptive resolution)
+        uint8_t rate_time;        // 1 byte  - Rate window start (adaptive resolution)
+        uint8_t unknown_time;     // 1 byte  - Unknown tracking start (adaptive resolution)
+        uint8_t greylist_flags;   // 1 byte  - Trust state (NEW=0, GREYLISTED=1, TRUSTED=2, BLOCKED=3)
+        uint8_t greylist_time;    // 1 byte  - First-seen timestamp (adaptive resolution)
     };
-    static_assert(sizeof(UnifiedCacheEntry) == 10, "UnifiedCacheEntry should be 10 bytes");
+    static_assert(sizeof(UnifiedCacheEntry) == 12, "UnifiedCacheEntry should be 12 bytes");
 
     // =========================================================================
     // Cuckoo Hash Table Implementation
@@ -175,9 +183,10 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
     // Since config changes require reboot, resolution is calculated once.
     //
     uint32_t cacheEpochMs = 0;
-    uint16_t posTimeResolution = 60;     // Seconds per tick for position
-    uint16_t rateTimeResolution = 60;    // Seconds per tick for rate limiting
-    uint16_t unknownTimeResolution = 60; // Seconds per tick for unknown tracking
+    uint16_t posTimeResolution = 60;       // Seconds per tick for position
+    uint16_t rateTimeResolution = 60;      // Seconds per tick for rate limiting
+    uint16_t unknownTimeResolution = 60;   // Seconds per tick for unknown tracking
+    uint16_t greylistTimeResolution = 60;  // Seconds per tick for greylist (fixed at greylist_timeout/2)
 
     // Calculate resolution from configured interval (called once at startup)
     static uint16_t calcTimeResolution(uint32_t intervalSecs)
@@ -213,6 +222,9 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
     uint8_t toRelativeUnknownTime(uint32_t nowMs) const { return toRelativeTime(nowMs, unknownTimeResolution); }
     uint32_t fromRelativeUnknownTime(uint8_t t) const { return fromRelativeTime(t, unknownTimeResolution); }
 
+    uint8_t toRelativeGreylistTime(uint32_t nowMs) const { return toRelativeTime(nowMs, greylistTimeResolution); }
+    uint32_t fromRelativeGreylistTime(uint8_t t) const { return fromRelativeTime(t, greylistTimeResolution); }
+
     // Epoch reset when any timestamp approaches overflow
     // With max resolution of 339 sec, 200 ticks = ~19 hours (safe margin for 24h max)
     bool needsEpochReset(uint32_t nowMs) const
@@ -222,8 +234,44 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
             maxRes = rateTimeResolution;
         if (unknownTimeResolution > maxRes)
             maxRes = unknownTimeResolution;
+        if (greylistTimeResolution > maxRes)
+            maxRes = greylistTimeResolution;
         return (nowMs - cacheEpochMs) > (200UL * maxRes * 1000UL);
     }
+
+    // =========================================================================
+    // Greylist Trust State
+    // =========================================================================
+    //
+    // Trust state machine:
+    //   NEW (0)       -> First time seeing this node
+    //   GREYLISTED (1) -> Timer running, waiting for trust to be established
+    //   TRUSTED (2)    -> Timeout elapsed, node is trusted
+    //   BLOCKED (3)    -> Manually blocked via admin (future use)
+    //
+    enum class TrustState : uint8_t { NEW = 0, GREYLISTED = 1, TRUSTED = 2, BLOCKED = 3 };
+
+    TrustState getTrustState(const UnifiedCacheEntry *entry) const
+    {
+        return static_cast<TrustState>(entry->greylist_flags & 0x03);
+    }
+
+    void setTrustState(UnifiedCacheEntry *entry, TrustState state)
+    {
+        entry->greylist_flags = (entry->greylist_flags & ~0x03) | static_cast<uint8_t>(state);
+    }
+
+    uint32_t getGreylistFirstSeenMs(const UnifiedCacheEntry *entry) const
+    {
+        return fromRelativeGreylistTime(entry->greylist_time);
+    }
+
+    void recordGreylistFirstSeen(UnifiedCacheEntry *entry, uint32_t nowMs)
+    {
+        entry->greylist_time = toRelativeGreylistTime(nowMs);
+    }
+
+    bool isGreylisted(NodeNum from, uint32_t nowMs, uint32_t timeoutMs) const;
     // =========================================================================
     // Position Fingerprint
     // =========================================================================
@@ -328,6 +376,7 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
     bool isMinHopsFromRequestor(const meshtastic_MeshPacket *p) const;
     bool isRateLimited(NodeNum from, uint32_t nowMs);
     bool shouldDropUnknown(const meshtastic_MeshPacket *p, uint32_t nowMs);
+    bool shouldDropGreylisted(NodeNum from, uint32_t nowMs);
 
     void logAction(const char *action, const meshtastic_MeshPacket *p, const char *reason) const;
     void incrementStat(uint32_t *field);

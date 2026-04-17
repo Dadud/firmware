@@ -396,6 +396,12 @@ typedef struct _meshtastic_TrafficManagementStats {
     uint32_t hop_exhausted_packets;
     /* Number of times router hop preservation was applied */
     uint32_t router_hops_preserved;
+    /* Number of packets dropped due to greylisting */
+    uint32_t greylist_drops;
+    /* Number of nodes currently on the greylist */
+    uint32_t greylisted_nodes;
+    /* Number of nodes promoted from greylist to trusted */
+    uint32_t trusted_nodes;
 } meshtastic_TrafficManagementStats;
 
 /* Health telemetry metrics */
@@ -528,7 +534,7 @@ extern "C" {
 #define meshtastic_PowerMetrics_init_zero        {false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0}
 #define meshtastic_AirQualityMetrics_init_zero   {false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0}
 #define meshtastic_LocalStats_init_zero          {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
-#define meshtastic_TrafficManagementStats_init_zero {0, 0, 0, 0, 0, 0, 0}
+#define meshtastic_TrafficManagementStats_init_zero {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 #define meshtastic_HealthMetrics_init_zero       {false, 0, false, 0, false, 0}
 #define meshtastic_HostMetrics_init_zero         {0, 0, 0, false, 0, false, 0, 0, 0, 0, false, ""}
 #define meshtastic_Telemetry_init_zero           {0, 0, {meshtastic_DeviceMetrics_init_zero}}

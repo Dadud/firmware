@@ -260,6 +260,12 @@ typedef struct _meshtastic_ModuleConfig_TrafficManagementConfig {
     bool exhaust_hop_position;
     /* Preserve hop_limit for router-to-router traffic */
     bool router_preserve_hops;
+    /* Enable greylisting to filter packets from nodes not in the trusted list */
+    bool greylisting_enabled;
+    /* Time in seconds to keep a node greylisted before considering removal */
+    uint32_t greylist_timeout_secs;
+    /* If true, greylisting only applies to packets arriving on local interface */
+    bool greylist_filter_local;
 } meshtastic_ModuleConfig_TrafficManagementConfig;
 
 /* Serial Config */

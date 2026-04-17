@@ -171,12 +171,15 @@ TrafficManagementModule::TrafficManagementModule() : MeshModule("TrafficManageme
         moduleConfig.traffic_management.position_min_interval_secs, default_traffic_mgmt_position_min_interval_secs));
     rateTimeResolution = calcTimeResolution(moduleConfig.traffic_management.rate_limit_window_secs);
     unknownTimeResolution = calcTimeResolution(kUnknownResetMs / 1000); // ~5 min default
+    greylistTimeResolution = calcTimeResolution(Default::getConfiguredOrDefault(
+        moduleConfig.traffic_management.greylist_timeout_secs, default_traffic_mgmt_greylist_timeout_secs));
 
     const auto &cfg = moduleConfig.traffic_management;
     TM_LOG_INFO("Enabled: pos_dedup=%d nodeinfo_resp=%d rate_limit=%d drop_unknown=%d exhaust_telem=%d exhaust_pos=%d "
-                "preserve_hops=%d",
+                "preserve_hops=%d greylist=%d (timeout=%us)",
                 cfg.position_dedup_enabled, cfg.nodeinfo_direct_response, cfg.rate_limit_enabled, cfg.drop_unknown_enabled,
-                cfg.exhaust_hop_telemetry, cfg.exhaust_hop_position, cfg.router_preserve_hops);
+                cfg.exhaust_hop_telemetry, cfg.exhaust_hop_position, cfg.router_preserve_hops, cfg.greylisting_enabled,
+                Default::getConfiguredOrDefault(cfg.greylist_timeout_secs, default_traffic_mgmt_greylist_timeout_secs));
     TM_LOG_DEBUG("Time resolutions: pos=%us, rate=%us, unknown=%us", posTimeResolution, rateTimeResolution,
                  unknownTimeResolution);
 
@@ -949,6 +952,23 @@ ProcessMessage TrafficManagementModule::handleReceived(const meshtastic_MeshPack
     // GPS jitter within the configured precision.
 
     if (!isFromUs(&mp) && !isToUs(&mp)) {
+        // -----------------------------------------------------------------
+        // Greylisting - New Node Trust Tracking
+        // -----------------------------------------------------------------
+        // Apply to broadcasts on channel 0 (public channel). New nodes are
+        // greylisted until timeout expires. This limits spam from node ID
+        // recycling without burdening legitimate new nodes in close-proximity
+        // scenarios (e.g., convention halls).
+
+        if (cfg.greylisting_enabled && isBroadcast(mp.to) && mp.channel == 0) {
+            if (shouldDropGreylisted(getFrom(&mp), nowMs)) {
+                logAction("drop", &mp, "greylist");
+                incrementStat(&stats.greylist_drops);
+                ignoreRequest = true;
+                return ProcessMessage::STOP; // Consumed — greylisted packet will not be rebroadcast
+            }
+        }
+
         if (cfg.position_dedup_enabled && mp.decoded.portnum == meshtastic_PortNum_POSITION_APP) {
             meshtastic_Position pos = meshtastic_Position_init_zero;
             if (pb_decode_from_bytes(mp.decoded.payload.bytes, mp.decoded.payload.size, &meshtastic_Position_msg, &pos)) {
@@ -1392,6 +1412,60 @@ bool TrafficManagementModule::shouldDropUnknown(const meshtastic_MeshPacket *p, 
                      drop ? "DROP" : "at-limit");
     }
     return drop;
+#endif
+}
+
+bool TrafficManagementModule::shouldDropGreylisted(NodeNum from, uint32_t nowMs)
+{
+#if TRAFFIC_MANAGEMENT_CACHE_SIZE == 0
+    (void)from;
+    (void)nowMs;
+    return false;
+#else
+    if (!moduleConfig.traffic_management.greylisting_enabled)
+        return false;
+
+    const uint32_t timeoutSecs = Default::getConfiguredOrDefault(
+        moduleConfig.traffic_management.greylist_timeout_secs, default_traffic_mgmt_greylist_timeout_secs);
+    if (timeoutSecs == 0)
+        return false;
+
+    concurrency::LockGuard guard(&cacheLock);
+    UnifiedCacheEntry *entry = findEntry(from);
+    if (!entry)
+        return false;
+
+    TrustState state = getTrustState(entry);
+
+    // NEW -> GREYLISTED transition: first broadcast seen
+    if (state == TrustState::NEW) {
+        setTrustState(entry, TrustState::GREYLISTED);
+        recordGreylistFirstSeen(entry, nowMs);
+        TM_LOG_INFO("[TM] Node 0x%08x greylisted for %u seconds", from, timeoutSecs);
+        incrementStat(&stats.greylisted_nodes);
+        state = TrustState::GREYLISTED;
+    }
+
+    // Check if greylisted node has exceeded timeout
+    if (state == TrustState::GREYLISTED) {
+        uint32_t timeoutMs = secsToMs(timeoutSecs);
+        uint32_t firstSeenMs = getGreylistFirstSeenMs(entry);
+        if ((nowMs - firstSeenMs) < timeoutMs) {
+            // Still in greylist period
+            TM_LOG_DEBUG("[TM] Node 0x%08x greylisted, %u ms remaining", from, timeoutMs - (nowMs - firstSeenMs));
+            return true;
+        } else {
+            // Timer expired - promote to trusted
+            setTrustState(entry, TrustState::TRUSTED);
+            TM_LOG_INFO("[TM] Node 0x%08x promoted to trusted", from);
+            incrementStat(&stats.trusted_nodes);
+            if (stats.greylisted_nodes > 0)
+                stats.greylisted_nodes--;
+        }
+    }
+
+    // TRUSTED or BLOCKED -> forward normally (BLOCKED could be filtered in future)
+    return false;
 #endif
 }
 
